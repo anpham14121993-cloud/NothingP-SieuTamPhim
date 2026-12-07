@@ -40,10 +40,10 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.1.0',
+  version: '1.2.0',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
-    'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server HX/LV/KP/VS/VH/OK/GJ)',
+    'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/HX/LV/KP/VS/VH/OK/GJ)',
   resources: [
     'catalog',
     { name: 'meta', types: ['movie', 'series'], idPrefixes: ['stp:'] },
@@ -968,6 +968,60 @@ async function resolveGanJingStreams(providerUrl, metaInfo) {
   return streams;
 }
 
+async function resolveNguonCStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const cleanUrl = String(providerUrl || '').replace(/[?&]autoplay=1\b/i, '');
+    const m = cleanUrl.match(/^(https?:\/\/[^/]+)\//i);
+    if (!m) return streams;
+    const ncOrigin = m[1];
+    const safariUa =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+    const res = await fetch(cleanUrl, {
+      method: 'POST',
+      headers: {
+        'User-Agent': safariUa,
+        'Content-Type': 'application/json',
+        Accept: '*/*',
+        Origin: ncOrigin,
+        Referer: cleanUrl,
+      },
+      body: JSON.stringify({
+        action: 'bootstrap',
+        referrer: FALLBACK_MAIN_URL + '/',
+        frame_origins: [FALLBACK_MAIN_URL],
+        request_grant: true,
+        playlist_format: 'hls',
+        pretty_url: true,
+        path_chunks: true,
+        bootstrap_format: 'json',
+      }),
+    });
+    if (!res.ok) return streams;
+    const data = await res.json();
+    const playlistUrl = data?.preissued?.playlist;
+    if (!playlistUrl) return streams;
+
+    const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    streams.push({
+      name: 'Nothing-P • STP\nNC HLS',
+      title: `${metaInfo.displayTitle}\nNC Server • HLS${audioTag}`,
+      url: playlistUrl,
+      behaviorHints: {
+        notWebReady: false,
+        bingeGroup: `stp-${metaInfo.slug}-nc`,
+        proxyHeaders: {
+          request: {
+            'User-Agent': safariUa,
+            Referer: ncOrigin + '/',
+          },
+        },
+      },
+    });
+  } catch (_) {}
+  return streams;
+}
+
 // Streaming zero-RAM PNG/fake-header -> MPEG-TS TransformStream (detects 0x47 at +0/+188/+376)
 function createPngToTsTransform() {
   let stripped = false;
@@ -1374,12 +1428,13 @@ async function handleStream(type, id, origin, env, ctx) {
   const rankSrv = (s) => {
     const k = String(s || '').toLowerCase();
     if (k === 'kp') return 0;
-    if (k === 'hx') return 1;
-    if (k === 'lv') return 2;
-    if (k === 'vs') return 3;
-    if (k === 'vh') return 4;
-    if (k === 'ok') return 5;
-    if (k === 'gj') return 6;
+    if (k === 'nc') return 1;
+    if (k === 'hx') return 2;
+    if (k === 'lv') return 3;
+    if (k === 'vs') return 4;
+    if (k === 'vh') return 5;
+    if (k === 'ok') return 6;
+    if (k === 'gj') return 7;
     return 9;
   };
   serverCodes.sort((a, b) => rankSrv(a) - rankSrv(b));
@@ -1444,6 +1499,8 @@ async function handleStream(type, id, origin, env, ctx) {
           },
         });
       }
+    } else if (/streamc\.xyz\/embed\.php/i.test(providerUrl)) {
+      allStreams.push(...(await resolveNguonCStreams(providerUrl, metaInfo)));
     } else if (/streamvsmov\.com\/video\//i.test(providerUrl)) {
       const vm = providerUrl.match(/^(https?:\/\/[^/]+)\/video\/([a-zA-Z0-9-]+)/i);
       if (vm) {
