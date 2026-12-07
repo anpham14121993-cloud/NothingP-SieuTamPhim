@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.4.0',
+  version: '1.4.1',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -510,7 +510,7 @@ function resolvePosterUrl(rawUrl, baseUrl) {
   const activeBase = (baseUrl || FALLBACK_IMG_BASE).replace(/\/+$/, '');
   if (/^https?:\/\//i.test(s)) {
     return s.replace(
-      /^https?:\/\/(?:(?:www|www1)\.)?sieutamphim\.cloud\b|^https?:\/\/img\.sieutamphim\.art\b/i,
+      /^https?:\/\/(?:[a-z0-9-]+\.)?sieutamphim\.[a-z]{2,}\b/i,
       activeBase
     );
   }
@@ -1561,7 +1561,7 @@ async function handleCatalog(type, catalogId, extra, ctx) {
 
   const basePath = CATALOG_PATHS[catalogId] || CATALOG_PATHS.stp_movies;
   const pagePath = page > 1 ? `${basePath}page/${page}/` : basePath;
-  const cacheKey = `https://stp-cache.internal/cat-v2/${catalogId}/p${page}`;
+  const cacheKey = `https://stp-cache.internal/cat-v3/${catalogId}/p${page}`;
 
   return cachedJson(cacheKey, 600, ctx, async () => {
     const r = await fetchSiteText(session, pagePath, session.baseUrl + '/');
@@ -1575,7 +1575,7 @@ async function handleMeta(type, id, ctx) {
   const slug = parts[0].toLowerCase() === 'stp' ? parts[1] : parts[0];
   if (!slug) return { meta: null };
 
-  const cacheKey = `https://stp-cache.internal/meta-v2/${encodeURIComponent(slug)}`;
+  const cacheKey = `https://stp-cache.internal/meta-v3/${encodeURIComponent(slug)}`;
   return cachedJson(cacheKey, 1800, ctx, async () => {
     const session = await bootstrapSession(ctx);
     const detailPath = `/xem-phim/${encodeURIComponent(slug)}/`;
