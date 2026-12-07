@@ -17,7 +17,7 @@ const FALLBACK_PROXY_URLS = [
   'https://get.sieutamphim.site',
 ];
 const FALLBACK_PROXY_SECRET = 'sieutamphim_secret_proxy_key_2026';
-const FALLBACK_IMG_BASE = 'https://img.sieutamphim.art';
+const FALLBACK_IMG_BASE = 'https://server.sieutamphim.art';
 const DEFAULT_TMDB_KEY = 'b97222227e0440713868b5d5b71898b0';
 const PAGE_SIZE = 42;
 
@@ -40,10 +40,10 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.0.0',
+  version: '1.1.0',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
-    'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE)',
+    'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server HX/LV/KP/VS/VH/OK/GJ)',
   resources: [
     'catalog',
     { name: 'meta', types: ['movie', 'series'], idPrefixes: ['stp:'] },
@@ -62,7 +62,7 @@ const MANIFEST = {
     { type: 'series', id: 'stp_voiceover', name: 'Nothing-P • STP - Thuyết Minh', extra: SEARCH_EXTRA },
     { type: 'movie', id: 'stp_latest', name: 'Nothing-P • STP - Mới Cập Nhật', extra: SEARCH_EXTRA },
   ],
-  logo: 'https://img.sieutamphim.art/wp-content/uploads/2025/03/cropped-favicon-192x192.png',
+  logo: 'https://server.sieutamphim.art/wp-content/uploads/2025/03/cropped-favicon-192x192.png',
   background: 'https://www.sieutamphim.pro/wp-content/themes/stp-linkhub-pro/assets/cover-banner.png',
 };
 
@@ -70,6 +70,7 @@ const ALLOWED_PROXY_HOST_PATTERNS = [
   /^[a-z0-9-]+\.sssrr\.org$/i,
   /^[a-z0-9-]+\.stream-baby\d*\.top$/i,
   /^cdn\.loadvid\.com$/i,
+  /^[a-z0-9-]+\.streamvsmov\.com$/i,
 ];
 
 function isAllowedProxyHost(hostname) {
@@ -470,17 +471,28 @@ async function bootstrapSession(ctx) {
   });
 }
 
+function safeAsciiUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    return encodeURI(decodeURI(s));
+  } catch (_) {
+    return s.replace(/[^\x20-\x7e]/g, (ch) => encodeURIComponent(ch));
+  }
+}
+
 async function fetchSiteText(session, pathOrUrl, referer) {
-  const url = /^https?:\/\//i.test(pathOrUrl)
+  const rawUrl = /^https?:\/\//i.test(pathOrUrl)
     ? pathOrUrl
     : session.baseUrl + (pathOrUrl.startsWith('/') ? pathOrUrl : '/' + pathOrUrl);
+  const url = safeAsciiUrl(rawUrl);
   const headers = {
     'User-Agent': UA,
     Accept: 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
     'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
   };
   if (session.cookie) headers.Cookie = session.cookie;
-  if (referer) headers.Referer = referer;
+  if (referer) headers.Referer = safeAsciiUrl(referer);
   const res = await fetch(url, { headers });
   if (!res.ok) return { ok: false, status: res.status, text: '' };
   return { ok: true, status: res.status, text: await res.text() };
@@ -493,12 +505,15 @@ async function fetchSiteText(session, pathOrUrl, referer) {
 function resolvePosterUrl(rawUrl, baseUrl) {
   const s = String(rawUrl || '').trim();
   if (!s) return '';
+  const activeBase = (baseUrl || FALLBACK_IMG_BASE).replace(/\/+$/, '');
   if (/^https?:\/\//i.test(s)) {
-    return s.replace(/^https?:\/\/(?:www\.)?sieutamphim\.cloud\b/i, FALLBACK_IMG_BASE);
+    return s.replace(
+      /^https?:\/\/(?:(?:www|www1)\.)?sieutamphim\.cloud\b|^https?:\/\/img\.sieutamphim\.art\b/i,
+      activeBase
+    );
   }
   if (s.startsWith('//')) return 'https:' + s;
-  if (s.startsWith('/wp-content/')) return FALLBACK_IMG_BASE + s;
-  return baseUrl + (s.startsWith('/') ? s : '/' + s);
+  return activeBase + (s.startsWith('/') ? s : '/' + s);
 }
 
 function extractSlugFromHref(href) {
@@ -760,7 +775,7 @@ async function resolveEmbedPhp(session, embedPhpPath, watchUrl) {
     r.text.match(/data-payload="([^"]+)"/i) ||
     r.text.match(/name="player-payload"\s+content="([^"]+)"/i);
   if (!m || !m[1]) return '';
-  return rot13(safeAtob(m[1])).replace(
+  return decodeHtml(rot13(safeAtob(m[1]))).replace(
     /^https?:\/\/(?:short\.ink|short\.icu|abyssplayer\.com|player\.abyssplayer\.com|play\.abyssplayer\.com)\//i,
     'https://abysscdn.com/'
   );
@@ -890,6 +905,106 @@ async function fetchLoadVidM3u8(videoHash) {
   if (!r2.ok) return null;
   const m3u8 = await r2.text();
   return m3u8 && m3u8.includes('#EXTM3U') ? m3u8 : null;
+}
+
+async function resolveOkRuStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const res = await fetch(providerUrl, {
+      headers: { 'User-Agent': UA, Accept: 'text/html,*/*;q=0.8' },
+    });
+    if (!res.ok) return streams;
+    const html = await res.text();
+    const dm = html.match(/data-options="([^"]+)"/i);
+    if (!dm || !dm[1]) return streams;
+    const opts = JSON.parse(decodeHtml(dm[1]));
+    const meta = opts?.flashvars?.metadata ? JSON.parse(opts.flashvars.metadata) : null;
+    const hlsUrl = meta?.ondemandHls || meta?.hlsManifestUrl || '';
+    const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    if (hlsUrl) {
+      streams.push({
+        name: 'Nothing-P • STP\nOK HLS',
+        title: `${metaInfo.displayTitle}\nOK Server • HLS${audioTag}`,
+        url: hlsUrl,
+        behaviorHints: {
+          notWebReady: false,
+          bingeGroup: `stp-${metaInfo.slug}-ok`,
+          proxyHeaders: { request: { 'User-Agent': UA, Referer: 'https://ok.ru/' } },
+        },
+      });
+    }
+  } catch (_) {}
+  return streams;
+}
+
+async function resolveGanJingStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const res = await fetch(providerUrl, {
+      headers: { 'User-Agent': UA, Accept: 'text/html,*/*;q=0.8' },
+    });
+    if (!res.ok) return streams;
+    const html = await res.text();
+    const m = html.match(/https?:\/\/[^"'\s\\<>]+master\.m3u8[^"'\s\\<>]*/i);
+    if (!m || !m[0]) return streams;
+    const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    streams.push({
+      name: 'Nothing-P • STP\nGJ HLS',
+      title: `${metaInfo.displayTitle}\nGJ Server • HLS${audioTag}`,
+      url: m[0],
+      behaviorHints: {
+        notWebReady: false,
+        bingeGroup: `stp-${metaInfo.slug}-gj`,
+        proxyHeaders: { request: { 'User-Agent': UA, Referer: 'https://www.ganjingworld.com/' } },
+      },
+    });
+  } catch (_) {}
+  return streams;
+}
+
+// Streaming zero-RAM PNG/fake-header -> MPEG-TS TransformStream (detects 0x47 at +0/+188/+376)
+function createPngToTsTransform() {
+  let stripped = false;
+  let pending = new Uint8Array(0);
+  return new TransformStream({
+    transform(chunk, controller) {
+      if (stripped) {
+        controller.enqueue(chunk);
+        return;
+      }
+      const merged = new Uint8Array(pending.length + chunk.length);
+      merged.set(pending, 0);
+      merged.set(chunk, pending.length);
+      if (merged.length < 4096) {
+        pending = merged;
+        return;
+      }
+      let off = 0;
+      const limit = Math.min(merged.length - 377, 4096);
+      for (let i = 0; i <= limit; i++) {
+        if (merged[i] === 0x47 && merged[i + 188] === 0x47 && merged[i + 376] === 0x47) {
+          off = i;
+          break;
+        }
+      }
+      stripped = true;
+      pending = new Uint8Array(0);
+      controller.enqueue(off > 0 ? merged.subarray(off) : merged);
+    },
+    flush(controller) {
+      if (pending.length > 0) {
+        let off = 0;
+        const limit = Math.min(pending.length - 377, 4096);
+        for (let i = 0; i <= limit; i++) {
+          if (pending[i] === 0x47 && pending[i + 188] === 0x47 && pending[i + 376] === 0x47) {
+            off = i;
+            break;
+          }
+        }
+        controller.enqueue(off > 0 ? pending.subarray(off) : pending);
+      }
+    },
+  });
 }
 
 // ============================================================
@@ -1132,7 +1247,7 @@ async function handleCatalog(type, catalogId, extra, ctx) {
 
   const basePath = CATALOG_PATHS[catalogId] || CATALOG_PATHS.stp_movies;
   const pagePath = page > 1 ? `${basePath}page/${page}/` : basePath;
-  const cacheKey = `https://stp-cache.internal/cat/${catalogId}/p${page}`;
+  const cacheKey = `https://stp-cache.internal/cat-v2/${catalogId}/p${page}`;
 
   return cachedJson(cacheKey, 600, ctx, async () => {
     const r = await fetchSiteText(session, pagePath, session.baseUrl + '/');
@@ -1146,7 +1261,7 @@ async function handleMeta(type, id, ctx) {
   const slug = parts[0].toLowerCase() === 'stp' ? parts[1] : parts[0];
   if (!slug) return { meta: null };
 
-  const cacheKey = `https://stp-cache.internal/meta/${encodeURIComponent(slug)}`;
+  const cacheKey = `https://stp-cache.internal/meta-v2/${encodeURIComponent(slug)}`;
   return cachedJson(cacheKey, 1800, ctx, async () => {
     const session = await bootstrapSession(ctx);
     const detailPath = `/xem-phim/${encodeURIComponent(slug)}/`;
@@ -1250,10 +1365,18 @@ async function handleStream(type, id, origin, env, ctx) {
   }
 
   const serverCodes = detail.servers?.length ? [...detail.servers] : ['hx', 'lv'];
-  serverCodes.sort((a, b) => {
-    const rank = (s) => (s === 'hx' ? 0 : s === 'lv' ? 1 : 2);
-    return rank(a) - rank(b);
-  });
+  const rankSrv = (s) => {
+    const k = String(s || '').toLowerCase();
+    if (k === 'kp') return 0;
+    if (k === 'hx') return 1;
+    if (k === 'lv') return 2;
+    if (k === 'vs') return 3;
+    if (k === 'vh') return 4;
+    if (k === 'ok') return 5;
+    if (k === 'gj') return 6;
+    return 9;
+  };
+  serverCodes.sort((a, b) => rankSrv(a) - rankSrv(b));
 
   const epTag = isSeries ? String(episodeNum) : 'Full';
   const candidatePaths = [];
@@ -1267,12 +1390,12 @@ async function handleStream(type, id, origin, env, ctx) {
     }
   };
 
+  if (!isSeries && detail.watchPath) addPath(detail.watchPath);
   for (const code of serverCodes) {
     const lc = String(code).toLowerCase();
-    if (lc === 'vc') continue;
+    if (lc === 'vc' || lc === 'gr') continue;
     addPath(`${detailPath}tap-${epTag}-${lc}-server`);
   }
-  if (!isSeries && detail.watchPath) addPath(detail.watchPath);
 
   const displayTitle = isSeries ? `${detail.title} • Tập ${episodeNum}` : detail.title;
   const metaInfo = { slug, displayTitle, audioLabel: detail.audioLabel };
@@ -1288,7 +1411,7 @@ async function handleStream(type, id, origin, env, ctx) {
     const parsed = parseWatchPage(wRes.text);
 
     for (const s of parsed.servers) {
-      if (s.code !== 'vc') addPath(s.path);
+      if (s.code !== 'vc' && s.code !== 'gr') addPath(s.path);
     }
 
     if (!parsed.embedPhpPath || visitedEmbeds.has(parsed.embedPhpPath)) continue;
@@ -1297,15 +1420,16 @@ async function handleStream(type, id, origin, env, ctx) {
     const providerUrl = await resolveEmbedPhp(session, parsed.embedPhpPath, session.baseUrl + wPath);
     if (!providerUrl) continue;
 
+    const audioTag = detail.audioLabel ? ' • ' + detail.audioLabel : '';
+
     if (/abysscdn\.com/i.test(providerUrl)) {
       const hxStreams = await resolveAbyssStreams(providerUrl, session, metaInfo, origin, secret);
       allStreams.push(...hxStreams);
     } else if (/loadvid\.com/i.test(providerUrl)) {
       const hashMatch = providerUrl.match(/\/play\/([a-zA-Z0-9_-]+)/);
       if (hashMatch && hashMatch[1]) {
-        const audioTag = detail.audioLabel ? ' • ' + detail.audioLabel : '';
         allStreams.push({
-          name: 'Nothing-P • STP\nHLS',
+          name: 'Nothing-P • STP\nLV HLS',
           title: `${displayTitle}\nLV Server • HLS Direct CDN${audioTag}`,
           url: `${origin}/lv/${encodeURIComponent(hashMatch[1])}.m3u8`,
           behaviorHints: {
@@ -1314,21 +1438,59 @@ async function handleStream(type, id, origin, env, ctx) {
           },
         });
       }
+    } else if (/streamvsmov\.com\/video\//i.test(providerUrl)) {
+      const vm = providerUrl.match(/^(https?:\/\/[^/]+)\/video\/([a-zA-Z0-9-]+)/i);
+      if (vm) {
+        const masterUrl = `${vm[1]}/stream/${vm[2]}/master.m3u8`;
+        const tok = await signProxyToken(
+          { u: masterUrl, r: vm[1] + '/', exp: Date.now() + 6 * 3600 * 1000 },
+          secret
+        );
+        allStreams.push({
+          name: 'Nothing-P • STP\nVS HLS',
+          title: `${displayTitle}\nVS Server • HLS${audioTag}`,
+          url: `${origin}/vs/${tok}.m3u8`,
+          behaviorHints: {
+            notWebReady: false,
+            bingeGroup: `stp-${slug}-vs`,
+          },
+        });
+      }
+    } else if (/vidhold\.com\/e\//i.test(providerUrl)) {
+      const vh = providerUrl.match(/^(https?:\/\/[^/]+)\/e\/([a-zA-Z0-9_-]+)/i);
+      if (vh) {
+        allStreams.push({
+          name: 'Nothing-P • STP\nVH HLS',
+          title: `${displayTitle}\nVH Server • HLS${audioTag}`,
+          url: `${vh[1]}/api/stream/${vh[2]}`,
+          behaviorHints: {
+            notWebReady: false,
+            bingeGroup: `stp-${slug}-vh`,
+            proxyHeaders: { request: { 'User-Agent': UA, Referer: `${vh[1]}/e/${vh[2]}` } },
+          },
+        });
+      }
+    } else if (/ok\.ru\/videoembed\//i.test(providerUrl)) {
+      allStreams.push(...(await resolveOkRuStreams(providerUrl, metaInfo)));
+    } else if (/ganjingworld\.com\/embed\//i.test(providerUrl)) {
+      allStreams.push(...(await resolveGanJingStreams(providerUrl, metaInfo)));
     } else if (/\.m3u8(?:$|\?)/i.test(providerUrl)) {
+      const cleanM3u8 = providerUrl.replace(/[?&]autoplay=1\b/i, '');
+      const isKp = /kkphim/i.test(cleanM3u8);
       allStreams.push({
-        name: 'Nothing-P • STP\nHLS',
-        title: `${displayTitle}\nDirect HLS${detail.audioLabel ? ' • ' + detail.audioLabel : ''}`,
-        url: providerUrl,
+        name: `Nothing-P • STP\n${isKp ? 'KP 1080p' : 'HLS'}`,
+        title: `${displayTitle}\n${isKp ? 'KP Server' : 'Direct HLS'} • HLS${audioTag}`,
+        url: cleanM3u8,
         behaviorHints: {
           notWebReady: false,
-          bingeGroup: `stp-${slug}-hls`,
+          bingeGroup: `stp-${slug}-${isKp ? 'kp' : 'hls'}`,
           proxyHeaders: { request: { 'User-Agent': UA, Referer: session.baseUrl + '/' } },
         },
       });
     } else if (/\.mp4(?:$|\?)/i.test(providerUrl)) {
       allStreams.push({
         name: 'Nothing-P • STP\nMP4',
-        title: `${displayTitle}\nDirect MP4${detail.audioLabel ? ' • ' + detail.audioLabel : ''}`,
+        title: `${displayTitle}\nDirect MP4${audioTag}`,
         url: providerUrl,
         behaviorHints: {
           notWebReady: true,
@@ -1450,6 +1612,81 @@ export default {
             ...CORS_HEADERS,
             'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
             'Cache-Control': 'no-store',
+          },
+        });
+      }
+
+      // VSmov HLS playlist rewriter (/vs/<token>.m3u8) -> rewrites .png segments to /vs-seg/<token>.ts
+      const vsMatch = path.match(/^\/vs\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\.m3u8$/);
+      if (vsMatch) {
+        const secret = (env && env.ADDON_SECRET) || 'nothingp-stp-worker-default-secret-2026';
+        const payload = await verifyProxyToken(vsMatch[1], secret);
+        if (!payload || !payload.u || (payload.exp && Date.now() > payload.exp)) {
+          return new Response('Invalid or expired token', { status: 403, headers: CORS_HEADERS });
+        }
+        const target = new URL(payload.u);
+        if (!isAllowedProxyHost(target.hostname)) {
+          return new Response('Host not allowed', { status: 403, headers: CORS_HEADERS });
+        }
+        const upRes = await fetch(target.toString(), {
+          headers: { 'User-Agent': UA, Referer: payload.r || target.origin + '/' },
+        });
+        if (!upRes.ok) {
+          return new Response('Upstream playlist error', { status: 502, headers: CORS_HEADERS });
+        }
+        const rawText = await upRes.text();
+        const lines = rawText.split(/\r?\n/);
+        const outLines = [];
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) {
+            outLines.push(line);
+          } else {
+            const abs = new URL(trimmed, target.toString()).toString();
+            const segTok = await signProxyToken(
+              { u: abs, r: payload.r || target.origin + '/', exp: Date.now() + 6 * 3600 * 1000 },
+              secret
+            );
+            const ext = /\.m3u8(?:\?|$)/i.test(abs) ? '.m3u8' : '.ts';
+            const route = ext === '.m3u8' ? '/vs/' : '/vs-seg/';
+            outLines.push(`${origin}${route}${segTok}${ext}`);
+          }
+        }
+        return new Response(outLines.join('\n'), {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+
+      // VSmov streaming PNG-to-TS segment unmasker (/vs-seg/<token>.ts)
+      const vsSegMatch = path.match(/^\/vs-seg\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\.ts$/);
+      if (vsSegMatch) {
+        const secret = (env && env.ADDON_SECRET) || 'nothingp-stp-worker-default-secret-2026';
+        const payload = await verifyProxyToken(vsSegMatch[1], secret);
+        if (!payload || !payload.u || (payload.exp && Date.now() > payload.exp)) {
+          return new Response('Invalid or expired token', { status: 403, headers: CORS_HEADERS });
+        }
+        const target = new URL(payload.u);
+        if (!isAllowedProxyHost(target.hostname)) {
+          return new Response('Host not allowed', { status: 403, headers: CORS_HEADERS });
+        }
+        const upRes = await fetch(target.toString(), {
+          headers: { 'User-Agent': UA, Referer: payload.r || target.origin + '/' },
+        });
+        if (!upRes.ok || !upRes.body) {
+          return new Response('Upstream segment error', { status: upRes.status || 502, headers: CORS_HEADERS });
+        }
+        const cleanStream = upRes.body.pipeThrough(createPngToTsTransform());
+        return new Response(cleanStream, {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            'Content-Type': 'video/mp2t',
+            'Cache-Control': 'public, max-age=3600',
           },
         });
       }
