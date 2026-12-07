@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.4.4',
+  version: '1.4.5',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -811,6 +811,8 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
     for (const s of mp4.sources) {
       if (!s || !s.size) continue;
       const lbl = String(s.label || 'HD');
+      const qNum = parseInt(lbl, 10);
+      if (!isNaN(qNum) && qNum < 720) continue; // Only 720p and above
       if (!groupsByLabel.has(lbl)) groupsByLabel.set(lbl, []);
       groupsByLabel.get(lbl).push(s);
     }
@@ -858,16 +860,6 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
             bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
             proxyHeaders: {
               request: {
-                'User-Agent': UA,
-                Referer: 'https://abysscdn.com/',
-              },
-            },
-            localProxy: {
-              enabled: true,
-              mode: 'prefix-skip',
-              skipBytes: 0,
-              contentType: 'video/mp4',
-              headers: {
                 'User-Agent': UA,
                 Referer: 'https://abysscdn.com/',
               },
@@ -1150,9 +1142,10 @@ async function resolveBloggerStreams(providerUrl, metaInfo, origin, secret) {
       const im = u.match(/[?&]itag=(\d+)/);
       if (!im) continue; // skip SABR URLs without itag
       const itag = parseInt(im[1], 10);
+      if (itag !== 22 && itag !== 37) continue; // Only 720p (22) & 1080p (37)
       if (!byItag.has(itag)) byItag.set(itag, u);
     }
-    const order = [22, 37, 18];
+    const order = [37, 22];
     const itags = [...byItag.keys()].sort((a, b) => {
       const ia = order.indexOf(a);
       const ib = order.indexOf(b);
@@ -1160,7 +1153,7 @@ async function resolveBloggerStreams(providerUrl, metaInfo, origin, secret) {
     });
     const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
     for (const itag of itags.slice(0, 2)) {
-      const qLabel = itag === 37 ? '1080p' : itag === 22 ? '720p' : itag === 18 ? '360p' : 'MP4';
+      const qLabel = itag === 37 ? '1080p' : '720p';
       const tok = await signProxyToken(
         {
           u: byItag.get(itag),
@@ -1235,7 +1228,8 @@ async function resolveVkStreams(providerUrl, metaInfo, origin, secret) {
     let m;
     const mp4s = [];
     while ((m = mp4Re.exec(text)) !== null) {
-      mp4s.push({ q: parseInt(m[1], 10), u: unesc(m[2]) });
+      const q = parseInt(m[1], 10);
+      if (q >= 720) mp4s.push({ q, u: unesc(m[2]) });
     }
     mp4s.sort((a, b) => b.q - a.q);
     if (mp4s.length) {
