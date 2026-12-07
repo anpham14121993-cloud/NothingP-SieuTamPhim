@@ -1,0 +1,14 @@
+services:
+  sieutamphim:
+    build: .
+    image: nothingp-sieutamphim:latest
+    container_name: nothingp-sieutamphim
+    restart: unless-stopped
+    ports:
+      - "${PORT:-7000}:7000"
+    environment:
+      - PORT=7000
+      - ADDON_SECRET=${ADDON_SECRET:-change-me-to-a-fixed-random-secret}
+      - TMDB_KEY=${TMDB_KEY:-}
+      # Optional: set HTTP/SOCKS5 proxy if your cloud VPS IP is blocked by abysscdn/streamc
+      # - UPSTREAM_PROXY=http://user:pass@proxy-host:port

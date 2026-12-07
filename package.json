@@ -5,6 +5,7 @@
   "description": "Nothing-P • Siêu Tầm Phim Cloudflare Worker Addon for Stremio / Nuvio",
   "main": "worker.js",
   "scripts": {
+    "start": "node server.js",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "test": "node test.mjs"

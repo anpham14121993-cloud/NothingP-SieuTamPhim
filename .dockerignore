@@ -1,0 +1,7 @@
+.git
+.github
+node_modules
+.wrangler
+.dev.vars
+test.mjs
+*.log
