@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.4.1',
+  version: '1.4.2',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -807,53 +807,106 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
     if (!mp4 || !Array.isArray(mp4.sources)) return streams;
 
     const domains = Array.isArray(mp4.domains) ? mp4.domains : [];
-    const byLabel = new Map();
+    const groupsByLabel = new Map();
     for (const s of mp4.sources) {
       if (!s || !s.size) continue;
       const lbl = String(s.label || 'HD');
-      const prev = byLabel.get(lbl);
-      if (
-        !prev ||
-        (prev.codec === 'av1' && s.codec !== 'av1') ||
-        (prev.codec === s.codec && !prev.status && s.status)
-      ) {
-        byLabel.set(lbl, s);
-      }
+      if (!groupsByLabel.has(lbl)) groupsByLabel.set(lbl, []);
+      groupsByLabel.get(lbl).push(s);
     }
 
-    const picked = [...byLabel.values()].sort(
-      (a, b) => (parseInt(b.label, 10) || 0) - (parseInt(a.label, 10) || 0)
+    const sortedLabels = [...groupsByLabel.keys()].sort(
+      (a, b) => (parseInt(b, 10) || 0) - (parseInt(a, 10) || 0)
     );
 
-    for (const src of picked) {
-      const dom = domains.find((d) => src.sub && d.includes(src.sub)) || domains[0];
-      if (!dom) continue;
+    const probeNode = async (cand) => {
+      const t0 = Date.now();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2800) : null;
+      try {
+        const pr = await fetch(cand.mp4Url, {
+          headers: {
+            'User-Agent': UA,
+            Referer: 'https://abysscdn.com/',
+            Range: 'bytes=0-131071',
+          },
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+        });
+        if (pr.status === 206 || pr.status === 200) {
+          const buf = await pr.arrayBuffer();
+          if (buf && buf.byteLength > 0) {
+            return { cand, ok: true, ms: Date.now() - t0 };
+          }
+        }
+        return { cand, ok: false, ms: 99999 };
+      } catch (_) {
+        return { cand, ok: false, ms: 99999 };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
 
-      const urlPath = `/mp4/${datas.md5_id}/${src.res_id}/${src.size}?v=${datas.slug}`;
-      const enc = await abyssEncryptSoraPath(urlPath, src.size);
-      const mp4Url = `https://${dom}/sora/${src.size}/${enc}`;
+    const groupResults = await Promise.all(
+      sortedLabels.map(async (lbl) => {
+        let list = groupsByLabel.get(lbl) || [];
+        const nonAv1 = list.filter((x) => String(x.codec || '').toLowerCase() !== 'av1');
+        if (nonAv1.length) list = nonAv1;
+        const active = list.filter((x) => x.status);
+        if (active.length) list = active;
 
-      const qual = String(src.label || 'HD');
-      const codecTag = String(src.codec || 'h264').toUpperCase();
-      const sizeStr = formatBytes(src.size);
-      const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+        const seenSub = new Set();
+        const cands = [];
+        for (const src of list) {
+          const dom = domains.find((d) => src.sub && d.includes(src.sub)) || domains[0];
+          if (!dom) continue;
+          const key = (src.sub || dom) + ':' + src.res_id;
+          if (seenSub.has(key)) continue;
+          seenSub.add(key);
+          const urlPath = `/mp4/${datas.md5_id}/${src.res_id}/${src.size}?v=${datas.slug}`;
+          const enc = await abyssEncryptSoraPath(urlPath, src.size);
+          cands.push({ src, dom, mp4Url: `https://${dom}/sora/${src.size}/${enc}` });
+          if (cands.length >= 4) break;
+        }
+        if (!cands.length) return [];
+        if (cands.length === 1) return [{ cand: cands[0], ms: 0, idx: 0, multiFallback: false }];
 
-      // Direct zero-bandwidth stream using proxyHeaders (for Stremio Desktop/Android/Nuvio/Aio-Stream)
-      streams.push({
-        name: `Nothing-P • STP\n${qual}`,
-        title: `${metaInfo.displayTitle}\nHX Server • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${audioTag}`,
-        url: mp4Url,
-        behaviorHints: {
-          notWebReady: true,
-          bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
-          proxyHeaders: {
-            request: {
-              'User-Agent': UA,
-              Referer: 'https://abysscdn.com/',
+        const probed = await Promise.all(cands.map(probeNode));
+        const okList = probed.filter((p) => p.ok).sort((a, b) => a.ms - b.ms);
+        if (okList.length > 0) {
+          return [{ cand: okList[0].cand, ms: okList[0].ms, idx: 0, multiFallback: false }];
+        }
+        // Fallback (e.g. CF Worker edge IP blocked 404 by *.sssrr.org): list mirrors so user can switch
+        return cands.slice(0, 3).map((c, idx) => ({ cand: c, ms: 0, idx: idx + 1, multiFallback: true }));
+      })
+    );
+
+    const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    for (const entries of groupResults) {
+      for (const entry of entries) {
+        const { src, mp4Url } = entry.cand;
+        const qual = String(src.label || 'HD');
+        const codecTag = String(src.codec || 'h264').toUpperCase();
+        const sizeStr = formatBytes(src.size);
+        const fastBadge = entry.ms > 0 ? ' ⚡' : '';
+        const mirrorTag = entry.multiFallback ? ` #${entry.idx}` : '';
+        const speedTag = entry.ms > 0 ? ` • ⚡ ${(entry.ms / 1000).toFixed(1)}s` : '';
+
+        streams.push({
+          name: `Nothing-P • STP\n${qual}${mirrorTag}${fastBadge}`,
+          title: `${metaInfo.displayTitle}\nHX Server${mirrorTag} • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${speedTag}${audioTag}`,
+          url: mp4Url,
+          behaviorHints: {
+            notWebReady: true,
+            bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
+            proxyHeaders: {
+              request: {
+                'User-Agent': UA,
+                Referer: 'https://abysscdn.com/',
+              },
             },
           },
-        },
-      });
+        });
+      }
     }
   } catch (_) {}
   return streams;
@@ -1721,126 +1774,159 @@ async function handleStream(type, id, origin, env, ctx) {
   const metaInfo = { slug, displayTitle, audioLabel: detail.audioLabel };
   const secret = (env && env.ADDON_SECRET) || 'nothingp-stp-worker-default-secret-2026';
 
-  const allStreams = [];
   const visitedEmbeds = new Set();
+  const embedJobs = [];
 
-  for (let i = 0; i < candidatePaths.length; i++) {
-    const wPath = candidatePaths[i];
-    const wRes = await fetchSiteText(session, wPath, session.baseUrl + detailPath);
-    if (!wRes.ok || !wRes.text) continue;
-    const parsed = parseWatchPage(wRes.text);
-
-    for (const s of parsed.servers) {
-      if (s.code !== 'vc' && s.code !== 'fm' && s.code !== 'dl' && s.code !== 'sn') addPath(s.path);
-    }
-
-    if (!parsed.embedPhpPath || visitedEmbeds.has(parsed.embedPhpPath)) continue;
-    visitedEmbeds.add(parsed.embedPhpPath);
-
-    const providerUrl = await resolveEmbedPhp(session, parsed.embedPhpPath, session.baseUrl + wPath);
-    if (!providerUrl) continue;
-
-    const audioTag = detail.audioLabel ? ' • ' + detail.audioLabel : '';
-
-    if (/abysscdn\.com/i.test(providerUrl)) {
-      const hxStreams = await resolveAbyssStreams(providerUrl, session, metaInfo, origin, secret);
-      allStreams.push(...hxStreams);
-    } else if (/loadvid\.com/i.test(providerUrl)) {
-      const hashMatch = providerUrl.match(/\/play\/([a-zA-Z0-9_-]+)/);
-      if (hashMatch && hashMatch[1]) {
-        allStreams.push({
-          name: 'Nothing-P • STP\nLV HLS',
-          title: `${displayTitle}\nLV Server • HLS Direct CDN${audioTag}`,
-          url: `${origin}/lv/${encodeURIComponent(hashMatch[1])}.m3u8`,
-          behaviorHints: {
-            notWebReady: false,
-            bingeGroup: `stp-${slug}-lv`,
-          },
-        });
+  // 1) Fetch first candidate watch page to discover exact server dropdown paths
+  if (candidatePaths.length > 0) {
+    const firstPath = candidatePaths[0];
+    const wRes = await fetchSiteText(session, firstPath, session.baseUrl + detailPath);
+    if (wRes.ok && wRes.text) {
+      const parsed = parseWatchPage(wRes.text);
+      for (const s of parsed.servers) {
+        if (s.code !== 'vc' && s.code !== 'fm' && s.code !== 'dl' && s.code !== 'sn') addPath(s.path);
       }
-    } else if (/streamc\.xyz\/embed\.php/i.test(providerUrl)) {
-      allStreams.push(...(await resolveNguonCStreams(providerUrl, metaInfo)));
-    } else if (/(?:[a-z0-9-]+\.)?(?:f4scdn\.com|f4splay\.vip|f4stream\.com|f4s\.top)\/e\//i.test(providerUrl)) {
-      allStreams.push(...(await resolveF4Stream(providerUrl, session, metaInfo)));
-    } else if (/streamvsmov\.com\/video\//i.test(providerUrl)) {
-      const vm = providerUrl.match(/^(https?:\/\/[^/]+)\/video\/([a-zA-Z0-9-]+)/i);
-      if (vm) {
-        const masterUrl = `${vm[1]}/stream/${vm[2]}/master.m3u8`;
-        const tok = await signProxyToken(
-          { u: masterUrl, r: vm[1] + '/', exp: Date.now() + 6 * 3600 * 1000 },
-          secret
-        );
-        allStreams.push({
-          name: 'Nothing-P • STP\nVS HLS',
-          title: `${displayTitle}\nVS Server • HLS${audioTag}`,
-          url: `${origin}/vs/${tok}.m3u8`,
-          behaviorHints: {
-            notWebReady: false,
-            bingeGroup: `stp-${slug}-vs`,
-          },
-        });
+      if (parsed.embedPhpPath && !visitedEmbeds.has(parsed.embedPhpPath)) {
+        visitedEmbeds.add(parsed.embedPhpPath);
+        embedJobs.push({ wPath: firstPath, embedPhpPath: parsed.embedPhpPath });
       }
-    } else if (/vidhold\.com\/e\//i.test(providerUrl)) {
-      const vh = providerUrl.match(/^(https?:\/\/[^/]+)\/e\/([a-zA-Z0-9_-]+)/i);
-      if (vh) {
-        allStreams.push({
-          name: 'Nothing-P • STP\nVH HLS',
-          title: `${displayTitle}\nVH Server • HLS${audioTag}`,
-          url: `${vh[1]}/api/stream/${vh[2]}`,
-          behaviorHints: {
-            notWebReady: false,
-            bingeGroup: `stp-${slug}-vh`,
-            proxyHeaders: { request: { 'User-Agent': UA, Referer: `${vh[1]}/e/${vh[2]}` } },
-          },
-        });
-      }
-    } else if (/ok\.ru\/videoembed\//i.test(providerUrl)) {
-      allStreams.push(...(await resolveOkRuStreams(providerUrl, metaInfo)));
-    } else if (/(?:vk\.com|vkvideo\.ru)\/video_ext\.php/i.test(providerUrl)) {
-      allStreams.push(...(await resolveVkStreams(providerUrl, metaInfo, origin, secret)));
-    } else if (/ganjingworld\.com\/embed\//i.test(providerUrl)) {
-      allStreams.push(...(await resolveGanJingStreams(providerUrl, metaInfo)));
-    } else if (/blogger\.com\/video\.g/i.test(providerUrl)) {
-      allStreams.push(...(await resolveBloggerStreams(providerUrl, metaInfo, origin, secret)));
-    } else if (/drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?)/i.test(providerUrl)) {
-      allStreams.push(...(await resolveGoogleDriveStreams(providerUrl, metaInfo)));
-    } else if (/(?:youtube\.com\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/i.test(providerUrl)) {
-      const ym = providerUrl.match(/(?:youtube\.com\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
-      if (ym && ym[1]) {
-        allStreams.push({
-          name: 'Nothing-P • STP\nYT',
-          title: `${displayTitle}\nYT Server • YouTube${audioTag}`,
-          ytId: ym[1],
-          behaviorHints: { notWebReady: false, bingeGroup: `stp-${slug}-yt` },
-        });
-      }
-    } else if (/\.m3u8(?:$|\?)/i.test(providerUrl)) {
-      const cleanM3u8 = providerUrl.replace(/[?&]autoplay=1\b/i, '');
-      const isKp = /kkphim/i.test(cleanM3u8);
-      allStreams.push({
-        name: `Nothing-P • STP\n${isKp ? 'KP 1080p' : 'HLS'}`,
-        title: `${displayTitle}\n${isKp ? 'KP Server' : 'Direct HLS'} • HLS${audioTag}`,
-        url: cleanM3u8,
-        behaviorHints: {
-          notWebReady: false,
-          bingeGroup: `stp-${slug}-${isKp ? 'kp' : 'hls'}`,
-          proxyHeaders: { request: { 'User-Agent': UA, Referer: session.baseUrl + '/' } },
-        },
-      });
-    } else if (/\.mp4(?:$|\?)/i.test(providerUrl)) {
-      allStreams.push({
-        name: 'Nothing-P • STP\nMP4',
-        title: `${displayTitle}\nDirect MP4${audioTag}`,
-        url: providerUrl,
-        behaviorHints: {
-          notWebReady: true,
-          bingeGroup: `stp-${slug}-mp4`,
-          proxyHeaders: { request: { 'User-Agent': UA, Referer: session.baseUrl + '/' } },
-        },
-      });
     }
   }
 
+  // 2) Fetch remaining candidate watch pages in parallel
+  if (candidatePaths.length > 1) {
+    const restPaths = candidatePaths.slice(1);
+    const restPages = await Promise.all(
+      restPaths.map(async (wPath) => {
+        try {
+          const wRes = await fetchSiteText(session, wPath, session.baseUrl + detailPath);
+          if (!wRes.ok || !wRes.text) return null;
+          return { wPath, parsed: parseWatchPage(wRes.text) };
+        } catch (_) {
+          return null;
+        }
+      })
+    );
+    for (const item of restPages) {
+      if (!item || !item.parsed.embedPhpPath) continue;
+      if (visitedEmbeds.has(item.parsed.embedPhpPath)) continue;
+      visitedEmbeds.add(item.parsed.embedPhpPath);
+      embedJobs.push({ wPath: item.wPath, embedPhpPath: item.parsed.embedPhpPath });
+    }
+  }
+
+  // 3) Resolve all embed.php + providers in parallel while preserving server rank order
+  const audioTag = detail.audioLabel ? ' • ' + detail.audioLabel : '';
+  const resolvedGroups = await Promise.all(
+    embedJobs.map(async ({ wPath, embedPhpPath }) => {
+      const out = [];
+      try {
+        const providerUrl = await resolveEmbedPhp(session, embedPhpPath, session.baseUrl + wPath);
+        if (!providerUrl) return out;
+
+        if (/abysscdn\.com/i.test(providerUrl)) {
+          out.push(...(await resolveAbyssStreams(providerUrl, session, metaInfo, origin, secret)));
+        } else if (/loadvid\.com/i.test(providerUrl)) {
+          const hashMatch = providerUrl.match(/\/play\/([a-zA-Z0-9_-]+)/);
+          if (hashMatch && hashMatch[1]) {
+            out.push({
+              name: 'Nothing-P • STP\nLV HLS',
+              title: `${displayTitle}\nLV Server • HLS Direct CDN${audioTag}`,
+              url: `${origin}/lv/${encodeURIComponent(hashMatch[1])}.m3u8`,
+              behaviorHints: {
+                notWebReady: false,
+                bingeGroup: `stp-${slug}-lv`,
+              },
+            });
+          }
+        } else if (/streamc\.xyz\/embed\.php/i.test(providerUrl)) {
+          out.push(...(await resolveNguonCStreams(providerUrl, metaInfo)));
+        } else if (/(?:[a-z0-9-]+\.)?(?:f4scdn\.com|f4splay\.vip|f4stream\.com|f4s\.top)\/e\//i.test(providerUrl)) {
+          out.push(...(await resolveF4Stream(providerUrl, session, metaInfo)));
+        } else if (/streamvsmov\.com\/video\//i.test(providerUrl)) {
+          const vm = providerUrl.match(/^(https?:\/\/[^/]+)\/video\/([a-zA-Z0-9-]+)/i);
+          if (vm) {
+            const masterUrl = `${vm[1]}/stream/${vm[2]}/master.m3u8`;
+            const tok = await signProxyToken(
+              { u: masterUrl, r: vm[1] + '/', exp: Date.now() + 6 * 3600 * 1000 },
+              secret
+            );
+            out.push({
+              name: 'Nothing-P • STP\nVS HLS',
+              title: `${displayTitle}\nVS Server • HLS${audioTag}`,
+              url: `${origin}/vs/${tok}.m3u8`,
+              behaviorHints: {
+                notWebReady: false,
+                bingeGroup: `stp-${slug}-vs`,
+              },
+            });
+          }
+        } else if (/vidhold\.com\/e\//i.test(providerUrl)) {
+          const vh = providerUrl.match(/^(https?:\/\/[^/]+)\/e\/([a-zA-Z0-9_-]+)/i);
+          if (vh) {
+            out.push({
+              name: 'Nothing-P • STP\nVH HLS',
+              title: `${displayTitle}\nVH Server • HLS${audioTag}`,
+              url: `${vh[1]}/api/stream/${vh[2]}`,
+              behaviorHints: {
+                notWebReady: false,
+                bingeGroup: `stp-${slug}-vh`,
+                proxyHeaders: { request: { 'User-Agent': UA, Referer: `${vh[1]}/e/${vh[2]}` } },
+              },
+            });
+          }
+        } else if (/ok\.ru\/videoembed\//i.test(providerUrl)) {
+          out.push(...(await resolveOkRuStreams(providerUrl, metaInfo)));
+        } else if (/(?:vk\.com|vkvideo\.ru)\/video_ext\.php/i.test(providerUrl)) {
+          out.push(...(await resolveVkStreams(providerUrl, metaInfo, origin, secret)));
+        } else if (/ganjingworld\.com\/embed\//i.test(providerUrl)) {
+          out.push(...(await resolveGanJingStreams(providerUrl, metaInfo)));
+        } else if (/blogger\.com\/video\.g/i.test(providerUrl)) {
+          out.push(...(await resolveBloggerStreams(providerUrl, metaInfo, origin, secret)));
+        } else if (/drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?)/i.test(providerUrl)) {
+          out.push(...(await resolveGoogleDriveStreams(providerUrl, metaInfo)));
+        } else if (/(?:youtube\.com\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/i.test(providerUrl)) {
+          const ym = providerUrl.match(/(?:youtube\.com\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
+          if (ym && ym[1]) {
+            out.push({
+              name: 'Nothing-P • STP\nYT',
+              title: `${displayTitle}\nYT Server • YouTube${audioTag}`,
+              ytId: ym[1],
+              behaviorHints: { notWebReady: false, bingeGroup: `stp-${slug}-yt` },
+            });
+          }
+        } else if (/\.m3u8(?:$|\?)/i.test(providerUrl)) {
+          const cleanM3u8 = providerUrl.replace(/[?&]autoplay=1\b/i, '');
+          const isKp = /kkphim/i.test(cleanM3u8);
+          out.push({
+            name: `Nothing-P • STP\n${isKp ? 'KP 1080p' : 'HLS'}`,
+            title: `${displayTitle}\n${isKp ? 'KP Server' : 'Direct HLS'} • HLS${audioTag}`,
+            url: cleanM3u8,
+            behaviorHints: {
+              notWebReady: false,
+              bingeGroup: `stp-${slug}-${isKp ? 'kp' : 'hls'}`,
+              proxyHeaders: { request: { 'User-Agent': UA, Referer: session.baseUrl + '/' } },
+            },
+          });
+        } else if (/\.mp4(?:$|\?)/i.test(providerUrl)) {
+          out.push({
+            name: 'Nothing-P • STP\nMP4',
+            title: `${displayTitle}\nDirect MP4${audioTag}`,
+            url: providerUrl,
+            behaviorHints: {
+              notWebReady: true,
+              bingeGroup: `stp-${slug}-mp4`,
+              proxyHeaders: { request: { 'User-Agent': UA, Referer: session.baseUrl + '/' } },
+            },
+          });
+        }
+      } catch (_) {}
+      return out;
+    })
+  );
+
+  const allStreams = [];
+  for (const grp of resolvedGroups) allStreams.push(...grp);
   return { streams: allStreams };
 }
 
