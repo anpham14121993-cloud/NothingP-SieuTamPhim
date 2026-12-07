@@ -918,7 +918,13 @@ async function resolveOkRuStreams(providerUrl, metaInfo) {
     const dm = html.match(/data-options="([^"]+)"/i);
     if (!dm || !dm[1]) return streams;
     const opts = JSON.parse(decodeHtml(dm[1]));
-    const meta = opts?.flashvars?.metadata ? JSON.parse(opts.flashvars.metadata) : null;
+    const rawMeta = opts?.flashvars?.metadata;
+    const meta =
+      typeof rawMeta === 'string'
+        ? JSON.parse(rawMeta)
+        : rawMeta && typeof rawMeta === 'object'
+          ? rawMeta
+          : null;
     const hlsUrl = meta?.ondemandHls || meta?.hlsManifestUrl || '';
     const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
     if (hlsUrl) {
