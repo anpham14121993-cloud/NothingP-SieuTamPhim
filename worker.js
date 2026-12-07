@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.4.3',
+  version: '1.4.4',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -819,89 +819,39 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
       (a, b) => (parseInt(b, 10) || 0) - (parseInt(a, 10) || 0)
     );
 
-    const probeNode = async (cand) => {
-      const t0 = Date.now();
-      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
-      try {
-        const pr = await fetch(cand.mp4Url, {
-          headers: {
-            'User-Agent': UA,
-            Referer: 'https://abysscdn.com/',
-            Range: 'bytes=0-524287',
-          },
-          ...(ctrl ? { signal: ctrl.signal } : {}),
-        });
-        if (pr.status === 206 || pr.status === 200) {
-          const buf = await pr.arrayBuffer();
-          if (buf && buf.byteLength > 0) {
-            const ms = Math.max(1, Date.now() - t0);
-            const kbps = Math.round(((buf.byteLength / 1024) * 1000) / ms);
-            return { cand, ok: true, ms, kbps };
-          }
-        }
-        return { cand, ok: false, ms: 99999, kbps: 0 };
-      } catch (_) {
-        return { cand, ok: false, ms: 99999, kbps: 0 };
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    };
-
-    const groupResults = await Promise.all(
-      sortedLabels.map(async (lbl) => {
-        let list = groupsByLabel.get(lbl) || [];
-        const nonAv1 = list.filter((x) => String(x.codec || '').toLowerCase() !== 'av1');
-        if (nonAv1.length) list = nonAv1;
-        const active = list.filter((x) => x.status);
-        if (active.length) list = active;
-
-        const seenSub = new Set();
-        const cands = [];
-        for (const src of list) {
-          const dom = domains.find((d) => src.sub && d.includes(src.sub)) || domains[0];
-          if (!dom) continue;
-          const key = (src.sub || dom) + ':' + src.res_id;
-          if (seenSub.has(key)) continue;
-          seenSub.add(key);
-          const urlPath = `/mp4/${datas.md5_id}/${src.res_id}/${src.size}?v=${datas.slug}`;
-          const enc = await abyssEncryptSoraPath(urlPath, src.size);
-          cands.push({ src, dom, mp4Url: `https://${dom}/sora/${src.size}/${enc}` });
-          if (cands.length >= 4) break;
-        }
-        if (!cands.length) return [];
-        if (cands.length === 1) return [{ cand: cands[0], kbps: 0, idx: 0, multiFallback: false }];
-
-        const probed = await Promise.all(cands.map(probeNode));
-        const okList = probed.filter((p) => p.ok).sort((a, b) => a.ms - b.ms);
-        if (okList.length > 0) {
-          return [{ cand: okList[0].cand, kbps: okList[0].kbps, idx: 0, multiFallback: false }];
-        }
-        // Fallback (e.g. CF Worker edge IP blocked 404 by *.sssrr.org): list mirrors so user can switch
-        return cands.slice(0, 3).map((c, idx) => ({ cand: c, kbps: 0, idx: idx + 1, multiFallback: true }));
-      })
-    );
-
     const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
-    for (const entries of groupResults) {
-      for (const entry of entries) {
-        const { src, mp4Url } = entry.cand;
+    for (const lbl of sortedLabels) {
+      let list = groupsByLabel.get(lbl) || [];
+      const nonAv1 = list.filter((x) => String(x.codec || '').toLowerCase() !== 'av1');
+      if (nonAv1.length) list = nonAv1;
+      const active = list.filter((x) => x.status);
+      if (active.length) list = active;
+
+      const seenSub = new Set();
+      const cands = [];
+      for (const src of list) {
+        const dom = domains.find((d) => src.sub && d.includes(src.sub)) || domains[0];
+        if (!dom) continue;
+        const key = (src.sub || dom) + ':' + src.res_id;
+        if (seenSub.has(key)) continue;
+        seenSub.add(key);
+        const urlPath = `/mp4/${datas.md5_id}/${src.res_id}/${src.size}?v=${datas.slug}`;
+        const enc = await abyssEncryptSoraPath(urlPath, src.size);
+        cands.push({ src, dom, mp4Url: `https://${dom}/sora/${src.size}/${enc}` });
+        if (cands.length >= 2) break;
+      }
+
+      const hasMulti = cands.length > 1;
+      for (let idx = 0; idx < cands.length; idx++) {
+        const { src, mp4Url } = cands[idx];
         const qual = String(src.label || 'HD');
         const codecTag = String(src.codec || 'h264').toUpperCase();
         const sizeStr = formatBytes(src.size);
-        const fastBadge = entry.kbps > 0 ? ' ⚡' : '';
-        const mirrorTag = entry.multiFallback ? ` #${entry.idx}` : '';
-        const speedStr =
-          entry.kbps >= 1024
-            ? `${(entry.kbps / 1024).toFixed(1)} MB/s`
-            : entry.kbps > 0
-            ? `${entry.kbps} KB/s`
-            : '';
-        const speedTag = speedStr ? ` • ⚡ ${speedStr}` : '';
+        const mirrorTag = hasMulti ? ` #${idx + 1}` : '';
 
         streams.push({
-          name: `Nothing-P • STP\n${qual}${mirrorTag}${fastBadge}`,
-          title: `${metaInfo.displayTitle}\nHX Server${mirrorTag} • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${speedTag}${audioTag}`,
+          name: `Nothing-P • STP\n${qual}${mirrorTag}`,
+          title: `${metaInfo.displayTitle}\nHX Server${mirrorTag} • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${audioTag}`,
           url: mp4Url,
           behaviorHints: {
             notWebReady: true,
