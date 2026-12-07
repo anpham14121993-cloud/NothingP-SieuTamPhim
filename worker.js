@@ -40,10 +40,10 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.3.0',
+  version: '1.4.0',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
-    'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/GJ)',
+    'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
   resources: [
     'catalog',
     { name: 'meta', types: ['movie', 'series'], idPrefixes: ['stp:'] },
@@ -71,6 +71,8 @@ const ALLOWED_PROXY_HOST_PATTERNS = [
   /^[a-z0-9-]+\.stream-baby\d*\.top$/i,
   /^cdn\.loadvid\.com$/i,
   /^[a-z0-9-]+\.streamvsmov\.com$/i,
+  /^[a-z0-9-]+\.googlevideo\.com$/i,
+  /^[a-z0-9-]+\.okcdn\.ru$/i,
 ];
 
 function isAllowedProxyHost(hostname) {
@@ -1105,6 +1107,175 @@ async function resolveF4Stream(providerUrl, session, metaInfo) {
   return streams;
 }
 
+async function resolveBloggerStreams(providerUrl, metaInfo, origin, secret) {
+  const streams = [];
+  try {
+    const cleanUrl = String(providerUrl || '').replace(/[?&]autoplay=1\b/i, '');
+    const res = await fetch(cleanUrl, {
+      headers: { 'User-Agent': UA, Accept: 'text/html,*/*;q=0.8' },
+    });
+    if (!res.ok) return streams;
+    const sc = res.headers.get('set-cookie') || '';
+    const cookie = sc ? sc.split(';')[0] : '';
+    const rawHtml = await res.text();
+    const decoded = rawHtml
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\\//g, '/')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"');
+    const urlMatches = decoded.match(/https:\/\/[a-z0-9.-]+\.googlevideo\.com\/videoplayback\?[^"'\s<>\\\]]+/gi) || [];
+    const byItag = new Map();
+    for (const u of urlMatches) {
+      const im = u.match(/[?&]itag=(\d+)/);
+      if (!im) continue; // skip SABR URLs without itag
+      const itag = parseInt(im[1], 10);
+      if (!byItag.has(itag)) byItag.set(itag, u);
+    }
+    const order = [22, 37, 18];
+    const itags = [...byItag.keys()].sort((a, b) => {
+      const ia = order.indexOf(a);
+      const ib = order.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    for (const itag of itags.slice(0, 2)) {
+      const qLabel = itag === 37 ? '1080p' : itag === 22 ? '720p' : itag === 18 ? '360p' : 'MP4';
+      const tok = await signProxyToken(
+        {
+          u: byItag.get(itag),
+          r: 'https://www.blogger.com/',
+          c: cookie || undefined,
+          exp: Date.now() + 5 * 3600 * 1000,
+        },
+        secret
+      );
+      streams.push({
+        name: `Nothing-P • STP\nBG ${qLabel}`,
+        title: `${metaInfo.displayTitle}\nBG Server • ${qLabel} MP4${audioTag}`,
+        url: `${origin}/p/${tok}.mp4`,
+        behaviorHints: {
+          notWebReady: false,
+          bingeGroup: `stp-${metaInfo.slug}-bg-${qLabel}`,
+        },
+      });
+    }
+  } catch (_) {}
+  return streams;
+}
+
+async function resolveVkStreams(providerUrl, metaInfo, origin, secret) {
+  const streams = [];
+  try {
+    const cleanUrl = decodeHtml(String(providerUrl || ''));
+    const oidM = cleanUrl.match(/[?&]oid=(-?\d+)/i);
+    const idM = cleanUrl.match(/[?&]id=(\d+)/i);
+    if (!oidM || !idM) return streams;
+    const vidKey = `${oidM[1]}_${idM[1]}`;
+    const res = await fetch('https://vk.com/al_video.php?act=show', {
+      method: 'POST',
+      headers: {
+        'User-Agent': UA,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Requested-With': 'XMLHttpRequest',
+        Referer: `https://vk.com/video${vidKey}`,
+      },
+      body: `act=show&al=1&autoplay=0&video=${encodeURIComponent(vidKey)}`,
+    });
+    if (!res.ok) return streams;
+    const text = await res.text();
+    const unesc = (u) => u.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
+    const hlsM = text.match(/"hls(?:_ondemand)?"\s*:\s*"(https?:[^"]+)"/i);
+    const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    if (hlsM && hlsM[1]) {
+      const hlsUrl = unesc(hlsM[1]);
+      let finalUrl = hlsUrl;
+      if (origin && secret && /\.okcdn\.ru\//i.test(hlsUrl)) {
+        const tok = await signProxyToken(
+          { u: hlsUrl, r: 'https://vk.com/', exp: Date.now() + 4 * 3600 * 1000 },
+          secret
+        );
+        finalUrl = `${origin}/vs/${tok}.m3u8`;
+      }
+      streams.push({
+        name: 'Nothing-P • STP\nVK HLS',
+        title: `${metaInfo.displayTitle}\nVK Server • HLS${audioTag}`,
+        url: finalUrl,
+        behaviorHints: {
+          notWebReady: false,
+          bingeGroup: `stp-${metaInfo.slug}-vk`,
+          ...(finalUrl === hlsUrl
+            ? { proxyHeaders: { request: { 'User-Agent': UA, Referer: 'https://vk.com/' } } }
+            : {}),
+        },
+      });
+      return streams;
+    }
+    const mp4Re = /"(?:url|mp4_)(\d+)"\s*:\s*"(https?:[^"]+)"/gi;
+    let m;
+    const mp4s = [];
+    while ((m = mp4Re.exec(text)) !== null) {
+      mp4s.push({ q: parseInt(m[1], 10), u: unesc(m[2]) });
+    }
+    mp4s.sort((a, b) => b.q - a.q);
+    if (mp4s.length) {
+      const best = mp4s[0];
+      streams.push({
+        name: `Nothing-P • STP\nVK ${best.q}p`,
+        title: `${metaInfo.displayTitle}\nVK Server • ${best.q}p MP4${audioTag}`,
+        url: best.u,
+        behaviorHints: {
+          notWebReady: true,
+          bingeGroup: `stp-${metaInfo.slug}-vk`,
+          proxyHeaders: { request: { 'User-Agent': UA, Referer: 'https://vk.com/' } },
+        },
+      });
+    }
+  } catch (_) {}
+  return streams;
+}
+
+async function resolveGoogleDriveStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const cleanUrl = String(providerUrl || '');
+    const idM =
+      cleanUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/i) ||
+      cleanUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/i);
+    if (!idM || !idM[1]) return streams;
+    const fileId = idM[1];
+    let dlUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
+
+    try {
+      const probe = await fetch(dlUrl, {
+        headers: { 'User-Agent': UA, Range: 'bytes=0-63' },
+      });
+      const ct = (probe.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) {
+        const html = await probe.text();
+        const uuidM = html.match(/name="uuid"\s+value="([^"]+)"/i);
+        if (uuidM && uuidM[1]) {
+          dlUrl += '&uuid=' + encodeURIComponent(uuidM[1]);
+        } else if (/quota\s+exceeded|too\s+many\s+users/i.test(html)) {
+          return streams;
+        }
+      }
+    } catch (_) {}
+
+    const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    streams.push({
+      name: 'Nothing-P • STP\nGR Direct',
+      title: `${metaInfo.displayTitle}\nGR Server • Google Drive${audioTag}`,
+      url: dlUrl,
+      behaviorHints: {
+        notWebReady: true,
+        bingeGroup: `stp-${metaInfo.slug}-gr`,
+        proxyHeaders: { request: { 'User-Agent': UA } },
+      },
+    });
+  } catch (_) {}
+  return streams;
+}
+
 // Streaming zero-RAM PNG/fake-header -> MPEG-TS TransformStream (detects 0x47 at +0/+188/+376)
 function createPngToTsTransform() {
   let stripped = false;
@@ -1518,8 +1689,12 @@ async function handleStream(type, id, origin, env, ctx) {
     if (k === 'vs') return 5;
     if (k === 'vh') return 6;
     if (k === 'ok') return 7;
-    if (k === 'gj') return 8;
-    return 9;
+    if (k === 'vk') return 8;
+    if (k === 'gj') return 9;
+    if (k === 'gr') return 10;
+    if (k === 'bg') return 11;
+    if (k === 'yt') return 12;
+    return 15;
   };
   serverCodes.sort((a, b) => rankSrv(a) - rankSrv(b));
 
@@ -1538,7 +1713,7 @@ async function handleStream(type, id, origin, env, ctx) {
   if (!isSeries && detail.watchPath) addPath(detail.watchPath);
   for (const code of serverCodes) {
     const lc = String(code).toLowerCase();
-    if (lc === 'vc' || lc === 'gr') continue;
+    if (lc === 'vc' || lc === 'fm' || lc === 'dl' || lc === 'sn') continue;
     addPath(`${detailPath}tap-${epTag}-${lc}-server`);
   }
 
@@ -1556,7 +1731,7 @@ async function handleStream(type, id, origin, env, ctx) {
     const parsed = parseWatchPage(wRes.text);
 
     for (const s of parsed.servers) {
-      if (s.code !== 'vc' && s.code !== 'gr') addPath(s.path);
+      if (s.code !== 'vc' && s.code !== 'fm' && s.code !== 'dl' && s.code !== 'sn') addPath(s.path);
     }
 
     if (!parsed.embedPhpPath || visitedEmbeds.has(parsed.embedPhpPath)) continue;
@@ -1621,8 +1796,24 @@ async function handleStream(type, id, origin, env, ctx) {
       }
     } else if (/ok\.ru\/videoembed\//i.test(providerUrl)) {
       allStreams.push(...(await resolveOkRuStreams(providerUrl, metaInfo)));
+    } else if (/(?:vk\.com|vkvideo\.ru)\/video_ext\.php/i.test(providerUrl)) {
+      allStreams.push(...(await resolveVkStreams(providerUrl, metaInfo, origin, secret)));
     } else if (/ganjingworld\.com\/embed\//i.test(providerUrl)) {
       allStreams.push(...(await resolveGanJingStreams(providerUrl, metaInfo)));
+    } else if (/blogger\.com\/video\.g/i.test(providerUrl)) {
+      allStreams.push(...(await resolveBloggerStreams(providerUrl, metaInfo, origin, secret)));
+    } else if (/drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?)/i.test(providerUrl)) {
+      allStreams.push(...(await resolveGoogleDriveStreams(providerUrl, metaInfo)));
+    } else if (/(?:youtube\.com\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/i.test(providerUrl)) {
+      const ym = providerUrl.match(/(?:youtube\.com\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
+      if (ym && ym[1]) {
+        allStreams.push({
+          name: 'Nothing-P • STP\nYT',
+          title: `${displayTitle}\nYT Server • YouTube${audioTag}`,
+          ytId: ym[1],
+          behaviorHints: { notWebReady: false, bingeGroup: `stp-${slug}-yt` },
+        });
+      }
     } else if (/\.m3u8(?:$|\?)/i.test(providerUrl)) {
       const cleanM3u8 = providerUrl.replace(/[?&]autoplay=1\b/i, '');
       const isKp = /kkphim/i.test(cleanM3u8);
@@ -1860,6 +2051,7 @@ export default {
 
         const upHeaders = new Headers({ 'User-Agent': UA });
         if (payload.r) upHeaders.set('Referer', payload.r);
+        if (payload.c) upHeaders.set('Cookie', payload.c);
         const range = request.headers.get('range');
         if (range) upHeaders.set('Range', range);
         const ifNoneMatch = request.headers.get('if-none-match');
