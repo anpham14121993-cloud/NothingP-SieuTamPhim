@@ -1,0 +1,15 @@
+{
+  "name": "nothingp-sieutamphim",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Nothing-P • Siêu Tầm Phim Cloudflare Worker Addon for Stremio / Nuvio",
+  "main": "worker.js",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "test": "node test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^3.109.2"
+  }
+}
