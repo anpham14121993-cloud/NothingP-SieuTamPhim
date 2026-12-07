@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.4.2',
+  version: '1.4.3',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -822,25 +822,27 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
     const probeNode = async (cand) => {
       const t0 = Date.now();
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2800) : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
       try {
         const pr = await fetch(cand.mp4Url, {
           headers: {
             'User-Agent': UA,
             Referer: 'https://abysscdn.com/',
-            Range: 'bytes=0-131071',
+            Range: 'bytes=0-524287',
           },
           ...(ctrl ? { signal: ctrl.signal } : {}),
         });
         if (pr.status === 206 || pr.status === 200) {
           const buf = await pr.arrayBuffer();
           if (buf && buf.byteLength > 0) {
-            return { cand, ok: true, ms: Date.now() - t0 };
+            const ms = Math.max(1, Date.now() - t0);
+            const kbps = Math.round(((buf.byteLength / 1024) * 1000) / ms);
+            return { cand, ok: true, ms, kbps };
           }
         }
-        return { cand, ok: false, ms: 99999 };
+        return { cand, ok: false, ms: 99999, kbps: 0 };
       } catch (_) {
-        return { cand, ok: false, ms: 99999 };
+        return { cand, ok: false, ms: 99999, kbps: 0 };
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -868,15 +870,15 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
           if (cands.length >= 4) break;
         }
         if (!cands.length) return [];
-        if (cands.length === 1) return [{ cand: cands[0], ms: 0, idx: 0, multiFallback: false }];
+        if (cands.length === 1) return [{ cand: cands[0], kbps: 0, idx: 0, multiFallback: false }];
 
         const probed = await Promise.all(cands.map(probeNode));
         const okList = probed.filter((p) => p.ok).sort((a, b) => a.ms - b.ms);
         if (okList.length > 0) {
-          return [{ cand: okList[0].cand, ms: okList[0].ms, idx: 0, multiFallback: false }];
+          return [{ cand: okList[0].cand, kbps: okList[0].kbps, idx: 0, multiFallback: false }];
         }
         // Fallback (e.g. CF Worker edge IP blocked 404 by *.sssrr.org): list mirrors so user can switch
-        return cands.slice(0, 3).map((c, idx) => ({ cand: c, ms: 0, idx: idx + 1, multiFallback: true }));
+        return cands.slice(0, 3).map((c, idx) => ({ cand: c, kbps: 0, idx: idx + 1, multiFallback: true }));
       })
     );
 
@@ -887,9 +889,15 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
         const qual = String(src.label || 'HD');
         const codecTag = String(src.codec || 'h264').toUpperCase();
         const sizeStr = formatBytes(src.size);
-        const fastBadge = entry.ms > 0 ? ' ⚡' : '';
+        const fastBadge = entry.kbps > 0 ? ' ⚡' : '';
         const mirrorTag = entry.multiFallback ? ` #${entry.idx}` : '';
-        const speedTag = entry.ms > 0 ? ` • ⚡ ${(entry.ms / 1000).toFixed(1)}s` : '';
+        const speedStr =
+          entry.kbps >= 1024
+            ? `${(entry.kbps / 1024).toFixed(1)} MB/s`
+            : entry.kbps > 0
+            ? `${entry.kbps} KB/s`
+            : '';
+        const speedTag = speedStr ? ` • ⚡ ${speedStr}` : '';
 
         streams.push({
           name: `Nothing-P • STP\n${qual}${mirrorTag}${fastBadge}`,
@@ -900,6 +908,16 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
             bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
             proxyHeaders: {
               request: {
+                'User-Agent': UA,
+                Referer: 'https://abysscdn.com/',
+              },
+            },
+            localProxy: {
+              enabled: true,
+              mode: 'prefix-skip',
+              skipBytes: 0,
+              contentType: 'video/mp4',
+              headers: {
                 'User-Agent': UA,
                 Referer: 'https://abysscdn.com/',
               },
