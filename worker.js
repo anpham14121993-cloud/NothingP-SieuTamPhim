@@ -1935,7 +1935,7 @@ export default {
       }
 
       if (path === '/manifest.json') {
-        return jsonResponse(MANIFEST, 200, 3600);
+        return jsonResponse(MANIFEST, 200, 0);
       }
 
       // LoadVid lightweight playlist endpoint (/lv/<hash>.m3u8) — 0 video bandwidth on Worker
