@@ -821,7 +821,7 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
       const sizeStr = formatBytes(src.size);
       const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
 
-      // Primary: Direct zero-bandwidth stream using proxyHeaders (for Stremio Desktop/Android/Nuvio)
+      // Direct zero-bandwidth stream using proxyHeaders (for Stremio Desktop/Android/Nuvio/Aio-Stream)
       streams.push({
         name: `Nothing-P • STP\n${qual}`,
         title: `${metaInfo.displayTitle}\nHX Server • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${audioTag}`,
@@ -837,23 +837,6 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
           },
         },
       });
-
-      // Secondary (for top quality only): signed Worker relay for Stremio Web / players ignoring proxyHeaders
-      if (streams.length === 1 && origin) {
-        const tok = await signProxyToken(
-          { u: mp4Url, r: 'https://abysscdn.com/', exp: Date.now() + 6 * 3600 * 1000 },
-          secret
-        );
-        streams.push({
-          name: `Nothing-P • STP\n${qual} Web`,
-          title: `${metaInfo.displayTitle}\nHX Proxy • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${audioTag}`,
-          url: `${origin}/p/${tok}.mp4`,
-          behaviorHints: {
-            notWebReady: false,
-            bingeGroup: `stp-${metaInfo.slug}-hxweb-${qual}`,
-          },
-        });
-      }
     }
   } catch (_) {}
   return streams;
