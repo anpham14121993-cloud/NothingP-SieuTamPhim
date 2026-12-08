@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.5.0',
+  version: '1.5.1',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -1192,19 +1192,55 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
         let finalUrl = '';
         let viaCdn = false;
         let isR2 = false;
+        let localProxyHint = null;
 
-        if (origin && secret) {
-          if (hasR2) {
-            const baseUrl = String(src.url).replace(/\/+$/, '') + '/' + String(src.path).replace(/^\/+/, '');
-            const filename = String(src.path).split('/').pop() || '';
+        if (hasR2) {
+          const baseUrl = String(src.url).replace(/\/+$/, '') + '/' + String(src.path).replace(/^\/+/, '');
+          const filename = String(src.path).split('/').pop() || '';
+          localProxyHint = {
+            enabled: true,
+            mode: 'abyss-cdn',
+            abyssType: 'r2',
+            totalSize: Number(src.size),
+            partSize: Number(src.partSize),
+            baseUrl,
+            headDecryptKey: filename,
+            contentType: 'video/mp4',
+            headers: {
+              'User-Agent': UA,
+              Referer: 'https://abysscdn.com/',
+            },
+          };
+          isR2 = true;
+          if (origin && secret) {
             const tok = await signProxyToken(
               { m: 'r2', b: baseUrl, ps: Number(src.partSize), sz: Number(src.size), k: filename, exp: tokenExp },
               secret
             );
             finalUrl = `${origin}/hx/${tok}.mp4`;
             viaCdn = true;
-            isR2 = true;
-          } else if (dom) {
+          }
+        } else if (dom) {
+          localProxyHint = {
+            enabled: true,
+            mode: 'abyss-cdn',
+            abyssType: 'chunk',
+            totalSize: Number(src.size),
+            partSize: 2097152,
+            baseUrl: `https://${dom}`,
+            abyssMd5Id: String(datas.md5_id),
+            abyssResId: Number(src.res_id),
+            contentType: 'video/mp4',
+            headers: {
+              'User-Agent': UA,
+              Referer: 'https://abysscdn.com/',
+            },
+          };
+          if (fd) {
+            localProxyHint.firstDataUrl = fd.url;
+            localProxyHint.firstDataSize = Number(fd.partSize);
+          }
+          if (origin && secret) {
             const payload = {
               m: 'chk',
               d: dom,
@@ -1231,14 +1267,14 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
         }
         if (!finalUrl) continue;
 
-        cands.push({ src, finalUrl, viaCdn, isR2 });
+        cands.push({ src, finalUrl, viaCdn, isR2, localProxyHint });
         // R2 CDN is globally cached & reliable -> 1 stream is enough; non-R2 keeps up to 2 mirrors
         if (isR2 || cands.length >= 2) break;
       }
 
       const hasMulti = cands.length > 1;
       for (let idx = 0; idx < cands.length; idx++) {
-        const { src, finalUrl, viaCdn, isR2 } = cands[idx];
+        const { src, finalUrl, viaCdn, isR2, localProxyHint } = cands[idx];
         const qual = String(src.label || 'HD');
         const codecTag = String(src.codec || 'h264').toUpperCase();
         const sizeStr = formatBytes(src.size);
@@ -1253,7 +1289,7 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
             ? {
                 notWebReady: false,
                 bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
-                localProxy: {
+                localProxy: localProxyHint || {
                   enabled: false,
                 },
               }
@@ -1266,7 +1302,7 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
                     Referer: 'https://abysscdn.com/',
                   },
                 },
-                localProxy: {
+                localProxy: localProxyHint || {
                   enabled: false,
                 },
               },
