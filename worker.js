@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.4.6',
+  version: '1.5.0',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -316,6 +316,331 @@ async function abyssEncryptSoraPath(pathStr, sizeNum) {
   for (let i = 0; i < ct.length; i++) bin += String.fromCharCode(ct[i]);
   const b1 = btoa(bin).replace(/=/g, '');
   return btoa(b1).replace(/=/g, '');
+}
+
+function hasMp4FtypSignature(bytes) {
+  if (!bytes || bytes.length < 12) return false;
+  // Standard MP4 header has 'ftyp' at bytes 4..7
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    return true;
+  }
+  const lim = Math.min(bytes.length, 1024);
+  let s = '';
+  for (let i = 0; i < lim; i++) s += String.fromCharCode(bytes[i]);
+  return s.indexOf('ftypisom') !== -1 || s.indexOf('ftypmp42') !== -1;
+}
+
+async function abyssDecryptFirst64K(rawBytes, filename) {
+  if (!rawBytes || !rawBytes.length || !filename) return rawBytes;
+  if (hasMp4FtypSignature(rawBytes)) return rawBytes;
+  const keyBytes = new TextEncoder().encode(md5AbyssHex(String(filename)));
+  const alg = { name: 'AES-CTR', length: 128, counter: new Uint8Array(keyBytes.slice(0, 16)) };
+  const key = await crypto.subtle.importKey('raw', keyBytes, alg, false, ['decrypt']);
+  const dec = new Uint8Array(await crypto.subtle.decrypt(alg, key, rawBytes));
+  return hasMp4FtypSignature(dec) ? dec : rawBytes;
+}
+
+function isAbyssCdnHost(hostname) {
+  return /^[a-z0-9-]+\.sssrr\.org$/i.test(String(hostname || '').toLowerCase());
+}
+
+function parseHttpByteRange(rangeHeader, totalSize, maxOpenSpan) {
+  if (!rangeHeader) {
+    const end = maxOpenSpan > 0 ? Math.min(totalSize - 1, maxOpenSpan - 1) : totalSize - 1;
+    return { isRange: false, start: 0, end, invalid: false };
+  }
+  const m = String(rangeHeader).trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!m) return { isRange: true, start: 0, end: 0, invalid: true };
+  let start;
+  let end;
+  if (m[1] === '' && m[2] !== '') {
+    // Suffix range: bytes=-N
+    const suffix = parseInt(m[2], 10);
+    if (!suffix || suffix <= 0) return { isRange: true, start: 0, end: 0, invalid: true };
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else if (m[1] !== '') {
+    start = parseInt(m[1], 10);
+    if (isNaN(start) || start < 0 || start >= totalSize) {
+      return { isRange: true, start: 0, end: 0, invalid: true };
+    }
+    if (m[2] !== '') {
+      end = parseInt(m[2], 10);
+      if (isNaN(end) || end < start) return { isRange: true, start: 0, end: 0, invalid: true };
+      // RFC 9110: clamp end to totalSize - 1 (eliminates AbyssCDN 416 bug!)
+      if (end >= totalSize) end = totalSize - 1;
+    } else {
+      end = maxOpenSpan > 0 ? Math.min(totalSize - 1, start + maxOpenSpan - 1) : totalSize - 1;
+    }
+  } else {
+    return { isRange: true, start: 0, end: 0, invalid: true };
+  }
+  return { isRange: true, start, end, invalid: false };
+}
+
+async function handleAbyssCdnProxy(request, payload) {
+  const totalSize = Number(payload.sz || 0);
+  if (!totalSize || totalSize <= 0) {
+    return new Response('Bad HX payload', { status: 400, headers: CORS_HEADERS });
+  }
+  if (request.method === 'HEAD' && !request.headers.get('range')) {
+    return new Response(null, {
+      status: 200,
+      headers: new Headers({
+        ...CORS_HEADERS,
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(totalSize),
+        'Cache-Control': 'no-store',
+      }),
+    });
+  }
+  const mode = payload.m === 'r2' ? 'r2' : 'chk';
+  // Cap open-ended ranges in chunk mode to 32MB (16 chunks, well under CF Worker 50-subrequest limit)
+  // In R2 mode, each part is ~459MB (only ~6 parts total), so open-ended can safely stream up to 256MB per 206
+  const maxOpenSpan = mode === 'chk' ? 32 * 1024 * 1024 : 256 * 1024 * 1024;
+  const parsed = parseHttpByteRange(request.headers.get('range'), totalSize, maxOpenSpan);
+  if (parsed.invalid) {
+    return new Response(null, {
+      status: 416,
+      headers: { ...CORS_HEADERS, 'Content-Range': `bytes */${totalSize}` },
+    });
+  }
+  const { isRange, start, end } = parsed;
+  const contentLength = end - start + 1;
+  const status = isRange || contentLength < totalSize ? 206 : 200;
+
+  const outHeaders = new Headers({
+    ...CORS_HEADERS,
+    'Content-Type': 'video/mp4',
+    'Accept-Ranges': 'bytes',
+    'Content-Length': String(contentLength),
+    'Cache-Control': 'no-store',
+  });
+  if (status === 206) {
+    outHeaders.set('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+  }
+
+  if (request.method === 'HEAD') {
+    return new Response(null, { status, headers: outHeaders });
+  }
+
+  const upBaseHeaders = {
+    'User-Agent': UA,
+    Referer: 'https://abysscdn.com/',
+  };
+
+  // ---- MODE 1: Cloudflare R2 Direct CDN Parts (459MB/part, cf=HIT, AES-CTR only on first 64KB) ----
+  if (mode === 'r2') {
+    const baseUrl = String(payload.b || '');
+    const partSize = Number(payload.ps || 0);
+    const filename = String(payload.k || '');
+    let baseHost = '';
+    try {
+      baseHost = new URL(baseUrl).hostname;
+    } catch (_) {
+      return new Response('Bad R2 URL', { status: 400, headers: CORS_HEADERS });
+    }
+    if (!partSize || !isAbyssCdnHost(baseHost)) {
+      return new Response('R2 host not allowed', { status: 403, headers: CORS_HEADERS });
+    }
+
+    const startPart = Math.floor(start / partSize);
+    const endPart = Math.floor(end / partSize);
+
+    // Zero-copy fast path: start >= 65536 and within a single 459MB R2 part (99.9% of playback requests)
+    if (start >= 65536 && startPart === endPart) {
+      const partUrl = baseUrl + (startPart ? String(startPart) : '');
+      const relStart = start - startPart * partSize;
+      const relEnd = end - startPart * partSize;
+      const upRes = await fetch(partUrl, {
+        headers: { ...upBaseHeaders, Range: `bytes=${relStart}-${relEnd}` },
+      });
+      if (!upRes.ok) {
+        return new Response('Upstream R2 error', { status: 502, headers: CORS_HEADERS });
+      }
+      return new Response(upRes.body, { status, headers: outHeaders });
+    }
+
+    // Build ordered segments: optional decrypted [0..65535] slice + raw R2 part slices
+    const segments = [];
+    let pos = start;
+    if (pos < 65536) {
+      const decEnd = Math.min(end, 65535);
+      segments.push({ type: 'r2-head', start: pos, end: decEnd });
+      pos = decEnd + 1;
+    }
+    while (pos <= end) {
+      const pIdx = Math.floor(pos / partSize);
+      const pStartByte = pIdx * partSize;
+      const pEndByte = Math.min(totalSize - 1, pStartByte + partSize - 1);
+      const segEnd = Math.min(end, pEndByte);
+      segments.push({
+        type: 'raw',
+        url: baseUrl + (pIdx ? String(pIdx) : ''),
+        relStart: pos - pStartByte,
+        relEnd: segEnd - pStartByte,
+      });
+      pos = segEnd + 1;
+    }
+
+    const stream = new ReadableStream({
+      async start(controller) {
+        try {
+          for (const seg of segments) {
+            if (seg.type === 'r2-head') {
+              const headLen = Math.min(65535, totalSize - 1);
+              const r = await fetch(baseUrl, {
+                headers: { ...upBaseHeaders, Range: `bytes=0-${headLen}` },
+              });
+              if (!r.ok) throw new Error('R2 head HTTP ' + r.status);
+              const raw = new Uint8Array(await r.arrayBuffer());
+              const dec = await abyssDecryptFirst64K(raw, filename);
+              controller.enqueue(dec.subarray(seg.start, seg.end + 1));
+            } else {
+              const r = await fetch(seg.url, {
+                headers: { ...upBaseHeaders, Range: `bytes=${seg.relStart}-${seg.relEnd}` },
+              });
+              if (!r.ok || !r.body) throw new Error('R2 part HTTP ' + r.status);
+              const reader = r.body.getReader();
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength) controller.enqueue(value);
+              }
+            }
+          }
+          controller.close();
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+    });
+    return new Response(stream, { status, headers: outHeaders });
+  }
+
+  // ---- MODE 2: Cloudflare Edge 2MB Chunks + Optional fristDatas (12-24MB CDN head) ----
+  const dom = String(payload.d || '');
+  const md5Id = payload.id;
+  const resId = payload.r;
+  const cs = Number(payload.cs || 2097152);
+  const fdUrl = String(payload.fd || '');
+  const fdSize = Number(payload.fds || 0);
+  if (!isAbyssCdnHost(dom) || !md5Id || !resId || !cs) {
+    return new Response('HX chunk host not allowed', { status: 403, headers: CORS_HEADERS });
+  }
+  let fdValid = false;
+  let fdFilename = '';
+  if (fdUrl && fdSize > 0) {
+    try {
+      const u = new URL(fdUrl);
+      if (isAbyssCdnHost(u.hostname)) {
+        fdValid = true;
+        fdFilename = u.pathname.split('/').pop() || '';
+      }
+    } catch (_) {}
+  }
+
+  const buildChunkUrl = async (partIdx) => {
+    const p = `/mp4/${md5Id}/${resId}/${totalSize}/${cs}/${partIdx}`;
+    const enc = await abyssEncryptSoraPath(p, totalSize);
+    return `https://${dom}/sora/${totalSize}/${enc}`;
+  };
+
+  // Fast path #1: entirely inside raw region of fristDatas (64KB .. fdSize-1) -> 1 subrequest zero-copy
+  if (fdValid && start >= 65536 && end < fdSize) {
+    const rFd = await fetch(fdUrl, {
+      headers: { ...upBaseHeaders, Range: `bytes=${start}-${end}` },
+    });
+    if (rFd.ok && rFd.body) {
+      return new Response(rFd.body, { status, headers: outHeaders });
+    }
+  }
+
+  // Fast path #2: entirely inside a single 2MB chunk (matches ExoPlayer ParallelRangeDataSource!) -> 1 subrequest zero-copy
+  const startPart = Math.floor(start / cs);
+  const endPart = Math.floor(end / cs);
+  if (startPart === endPart && (!fdValid || start >= fdSize)) {
+    const chunkUrl = await buildChunkUrl(startPart);
+    const relStart = start - startPart * cs;
+    const relEnd = end - startPart * cs;
+    const upRes = await fetch(chunkUrl, {
+      headers: { ...upBaseHeaders, Range: `bytes=${relStart}-${relEnd}` },
+    });
+    if (!upRes.ok) {
+      return new Response('Upstream HX chunk error', { status: 502, headers: CORS_HEADERS });
+    }
+    return new Response(upRes.body, { status, headers: outHeaders });
+  }
+
+  // Multi-chunk / fristDatas head streaming via ReadableStream
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        let pos = start;
+        // Serve [pos .. min(end, fdSize-1)] from fristDatas CDN when available
+        if (fdValid && pos < fdSize) {
+          const fdEnd = Math.min(end, fdSize - 1);
+          let fdOk = true;
+          if (pos < 65536) {
+            const headLen = Math.min(65535, fdSize - 1);
+            const r = await fetch(fdUrl, {
+              headers: { ...upBaseHeaders, Range: `bytes=0-${headLen}` },
+            });
+            if (r.ok) {
+              const raw = new Uint8Array(await r.arrayBuffer());
+              const dec = await abyssDecryptFirst64K(raw, fdFilename);
+              const sliceEnd = Math.min(fdEnd, headLen);
+              controller.enqueue(dec.subarray(pos, sliceEnd + 1));
+              pos = sliceEnd + 1;
+            } else {
+              fdOk = false;
+            }
+          }
+          if (fdOk && pos <= fdEnd) {
+            const r = await fetch(fdUrl, {
+              headers: { ...upBaseHeaders, Range: `bytes=${pos}-${fdEnd}` },
+            });
+            if (r.ok && r.body) {
+              const reader = r.body.getReader();
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength) controller.enqueue(value);
+              }
+              pos = fdEnd + 1;
+            }
+          }
+        }
+
+        // Serve remaining bytes via 2MB Cloudflare CDN chunks
+        while (pos <= end) {
+          const pIdx = Math.floor(pos / cs);
+          const pStartByte = pIdx * cs;
+          const pEndByte = Math.min(totalSize - 1, pStartByte + cs - 1);
+          const segEnd = Math.min(end, pEndByte);
+          const relStart = pos - pStartByte;
+          const relEnd = segEnd - pStartByte;
+          const chunkUrl = await buildChunkUrl(pIdx);
+          const r = await fetch(chunkUrl, {
+            headers: { ...upBaseHeaders, Range: `bytes=${relStart}-${relEnd}` },
+          });
+          if (!r.ok || !r.body) throw new Error('HX chunk HTTP ' + r.status);
+          const reader = r.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) controller.enqueue(value);
+          }
+          pos = segEnd + 1;
+        }
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+  return new Response(stream, { status, headers: outHeaders });
 }
 
 async function signProxyToken(payloadObj, secret) {
@@ -807,6 +1132,20 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
     if (!mp4 || !Array.isArray(mp4.sources)) return streams;
 
     const domains = Array.isArray(mp4.domains) ? mp4.domains : [];
+    const fristDatas = Array.isArray(mp4.fristDatas) ? mp4.fristDatas : [];
+    const findFristData = (src) =>
+      fristDatas.find(
+        (f) =>
+          f &&
+          f.url &&
+          f.partSize &&
+          Number(f.size) === Number(src.size) &&
+          Number(f.res_id) === Number(src.res_id) &&
+          (!f.codec || String(f.codec).toLowerCase() === String(src.codec || 'h264').toLowerCase())
+      ) || null;
+    const isR2Source = (src) =>
+      Boolean(src && src.url && src.path && Number(src.partSize) > 0 && /^https?:\/\//i.test(src.url));
+
     const groupsByLabel = new Map();
     for (const s of mp4.sources) {
       if (!s || !s.size) continue;
@@ -822,6 +1161,8 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
     );
 
     const audioTag = metaInfo.audioLabel ? ' • ' + metaInfo.audioLabel : '';
+    const tokenExp = Date.now() + 12 * 3600 * 1000;
+
     for (const lbl of sortedLabels) {
       let list = groupsByLabel.get(lbl) || [];
       const nonAv1 = list.filter((x) => String(x.codec || '').toLowerCase() !== 'av1');
@@ -829,45 +1170,106 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
       const active = list.filter((x) => x.status);
       if (active.length) list = active;
 
+      // Official AbyssCDN priority: R2 CDN (url+path) > fristDatas CDN > smaller size
+      list = list.slice().sort((a, b) => {
+        const ra = isR2Source(a) ? 2 : findFristData(a) ? 1 : 0;
+        const rb = isR2Source(b) ? 2 : findFristData(b) ? 1 : 0;
+        if (rb !== ra) return rb - ra;
+        return Number(a.size || 0) - Number(b.size || 0);
+      });
+
       const seenSub = new Set();
       const cands = [];
       for (const src of list) {
+        const hasR2 = isR2Source(src);
         const dom = domains.find((d) => src.sub && d.includes(src.sub)) || domains[0];
-        if (!dom) continue;
-        const key = (src.sub || dom) + ':' + src.res_id;
+        if (!hasR2 && !dom) continue;
+        const key = (hasR2 ? src.path : src.sub || dom) + ':' + src.res_id + ':' + src.size;
         if (seenSub.has(key)) continue;
         seenSub.add(key);
-        const urlPath = `/mp4/${datas.md5_id}/${src.res_id}/${src.size}?v=${datas.slug}`;
-        const enc = await abyssEncryptSoraPath(urlPath, src.size);
-        cands.push({ src, dom, mp4Url: `https://${dom}/sora/${src.size}/${enc}` });
-        if (cands.length >= 2) break;
+
+        const fd = findFristData(src);
+        let finalUrl = '';
+        let viaCdn = false;
+        let isR2 = false;
+
+        if (origin && secret) {
+          if (hasR2) {
+            const baseUrl = String(src.url).replace(/\/+$/, '') + '/' + String(src.path).replace(/^\/+/, '');
+            const filename = String(src.path).split('/').pop() || '';
+            const tok = await signProxyToken(
+              { m: 'r2', b: baseUrl, ps: Number(src.partSize), sz: Number(src.size), k: filename, exp: tokenExp },
+              secret
+            );
+            finalUrl = `${origin}/hx/${tok}.mp4`;
+            viaCdn = true;
+            isR2 = true;
+          } else if (dom) {
+            const payload = {
+              m: 'chk',
+              d: dom,
+              id: datas.md5_id,
+              r: src.res_id,
+              sz: Number(src.size),
+              cs: 2097152,
+              exp: tokenExp,
+            };
+            if (fd) {
+              payload.fd = fd.url;
+              payload.fds = Number(fd.partSize);
+            }
+            const tok = await signProxyToken(payload, secret);
+            finalUrl = `${origin}/hx/${tok}.mp4`;
+            viaCdn = true;
+          }
+        }
+
+        if (!finalUrl && dom) {
+          const urlPath = `/mp4/${datas.md5_id}/${src.res_id}/${src.size}?v=${datas.slug}`;
+          const enc = await abyssEncryptSoraPath(urlPath, src.size);
+          finalUrl = `https://${dom}/sora/${src.size}/${enc}`;
+        }
+        if (!finalUrl) continue;
+
+        cands.push({ src, finalUrl, viaCdn, isR2 });
+        // R2 CDN is globally cached & reliable -> 1 stream is enough; non-R2 keeps up to 2 mirrors
+        if (isR2 || cands.length >= 2) break;
       }
 
       const hasMulti = cands.length > 1;
       for (let idx = 0; idx < cands.length; idx++) {
-        const { src, mp4Url } = cands[idx];
+        const { src, finalUrl, viaCdn, isR2 } = cands[idx];
         const qual = String(src.label || 'HD');
         const codecTag = String(src.codec || 'h264').toUpperCase();
         const sizeStr = formatBytes(src.size);
         const mirrorTag = hasMulti ? ` #${idx + 1}` : '';
+        const cdnBadge = isR2 ? ' ⚡' : '';
 
         streams.push({
-          name: `Nothing-P • STP\n${qual}${mirrorTag}`,
-          title: `${metaInfo.displayTitle}\nHX Server${mirrorTag} • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${audioTag}`,
-          url: mp4Url,
-          behaviorHints: {
-            notWebReady: true,
-            bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
-            proxyHeaders: {
-              request: {
-                'User-Agent': UA,
-                Referer: 'https://abysscdn.com/',
+          name: `Nothing-P • STP\n${qual}${cdnBadge}${mirrorTag}`,
+          title: `${metaInfo.displayTitle}\nHX Server${isR2 ? ' ⚡ CDN' : ''}${mirrorTag} • MP4 ${codecTag}${sizeStr ? ' • ' + sizeStr : ''}${audioTag}`,
+          url: finalUrl,
+          behaviorHints: viaCdn
+            ? {
+                notWebReady: false,
+                bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
+                localProxy: {
+                  enabled: false,
+                },
+              }
+            : {
+                notWebReady: true,
+                bingeGroup: `stp-${metaInfo.slug}-hx-${qual}`,
+                proxyHeaders: {
+                  request: {
+                    'User-Agent': UA,
+                    Referer: 'https://abysscdn.com/',
+                  },
+                },
+                localProxy: {
+                  enabled: false,
+                },
               },
-            },
-            localProxy: {
-              enabled: false,
-            },
-          },
         });
       }
     }
@@ -2081,6 +2483,18 @@ export default {
             'Cache-Control': 'public, max-age=3600',
           },
         });
+      }
+
+      // Signed AbyssCDN (HX) Edge-CDN Range proxy (/hx/<token>.mp4)
+      // Uses Cloudflare R2 parts (cf=HIT, 459MB/part) or 2MB CDN chunks + fristDatas (no 302 trycloudflare, no 416)
+      const hxMatch = path.match(/^\/hx\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?:\.mp4)?$/);
+      if (hxMatch) {
+        const secret = (env && env.ADDON_SECRET) || 'nothingp-stp-worker-default-secret-2026';
+        const payload = await verifyProxyToken(hxMatch[1], secret);
+        if (!payload || !payload.sz || (payload.exp && Date.now() > payload.exp)) {
+          return new Response('Invalid or expired HX token', { status: 403, headers: CORS_HEADERS });
+        }
+        return await handleAbyssCdnProxy(request, payload);
       }
 
       // Signed streaming proxy (/p/<token>.mp4) with strict host allowlist & zero-buffer pipe
