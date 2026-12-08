@@ -40,7 +40,7 @@ const SEARCH_EXTRA = [
 
 const MANIFEST = {
   id: 'com.nothingp.sieutamphim',
-  version: '1.4.5',
+  version: '1.4.6',
   name: 'Nothing-P • Siêu Tầm Phim',
   description:
     'Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (Phim lẻ, Phim bộ, Hoạt hình lồng tiếng HTV3/TVH/ACE • đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)',
@@ -864,6 +864,9 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo, origin, secre
                 Referer: 'https://abysscdn.com/',
               },
             },
+            localProxy: {
+              enabled: false,
+            },
           },
         });
       }
@@ -1285,6 +1288,7 @@ async function resolveGoogleDriveStreams(providerUrl, metaInfo) {
         notWebReady: true,
         bingeGroup: `stp-${metaInfo.slug}-gr`,
         proxyHeaders: { request: { 'User-Agent': UA } },
+        localProxy: { enabled: false },
       },
     });
   } catch (_) {}
